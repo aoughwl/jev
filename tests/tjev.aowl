@@ -1,0 +1,123 @@
+## Offline tests: no network. The request body, the question checks, and the
+## reading of RECORDED replies (tests/replies: real ones from the API, and
+## planted, hand-written bad ones) — each check has a control that fails it.
+## Run from the repo root: ./build.sh test
+
+import std/syncio
+import jev
+import ticket
+
+var fails = 0
+var checks = 0
+
+proc check(ok: bool; what: string) =
+  inc checks
+  if not ok:
+    echo "FAIL: ", what
+    inc fails
+
+proc reply(name: string): string =
+  try: result = readFile("tests/replies/" & name)
+  except: result = ""
+
+proc near(a, b: float): bool = a - b < 0.0001 and b - a < 0.0001
+
+proc main() =
+  let qs = ticketQuestions()      # kind (choice), question (yes/no), urgency (score)
+  let hello = choice("greeting", "Which greeting is this?",
+                     @[opt("hello", "a greeting such as \"hi\""), opt("goodbye")])
+  let yn = noul("question", "Is this message a question?")
+
+  # the body, byte for byte (an option without a description is sent as null)
+  let body = buildBody("jev-latest", "hi there!", @[hello, yn])
+  check(body == "{\"model\":\"jev-latest\",\"state\":\"hi there!\",\"questions\":{\"greeting\":{\"type\":\"choice\",\"instructions\":\"Which greeting is this?\",\"criteria\":{\"hello\":\"a greeting such as \\\"hi\\\"\",\"goodbye\":null}},\"question\":{\"type\":\"noul\",\"instructions\":\"Is this message a question?\"}}}",
+        "request body: " & body)
+  let sc = score("urgency", "How urgent is this message?", @["Can wait", "Needs attention this week", "Needs attention today"])
+  check(buildBody("jev-latest", "x", @[sc]) ==
+        "{\"model\":\"jev-latest\",\"state\":\"x\",\"questions\":{\"urgency\":{\"type\":\"score\",\"instructions\":\"How urgent is this message?\",\"criteria\":[\"Can wait\",\"Needs attention this week\",\"Needs attention today\"]}}}",
+        "score body")
+
+  # the question checks (no network)
+  check(checkQuestions(qs) == "", "good questions pass")
+  check(checkQuestions(@[hello, yn]) == "", "hello world questions pass")
+  check(checkQuestions(@[]) != "", "no questions refused")
+  check(checkQuestions(@[choice("a", "?", @[])]) != "", "a choice with no options refused")
+  check(checkQuestions(@[choice("a", "?", @[opt("x"), opt("x")])]) != "", "two options with one name refused")
+  check(checkQuestions(@[yn, yn]) != "", "two questions with one name refused")
+
+  # a real reply: the live test's request (tests/ticket.aowl), recorded 2026-11-26
+  let r = parseReply(200, reply("choice-ok.json"), qs)
+  check(r.ok, "real reply read: " & r.error)
+  check(r.model == "jev-1.14.0", "model")
+  check(r.inputTokens == 441, "input tokens")
+  if r.ok:
+    let a = r.answer("kind")
+    check(a.choice == "billing", "choice billing")
+    check(a.probabilities.len == 3 and a.probabilities[0].name == "billing" and
+          near(a.probabilities[0].p, 1.0) and near(a.probabilities[1].p, 0.0) and
+          near(a.probabilities[2].p, 0.0), "distribution")
+    check(near(a.confidence, 1.0), "confidence")
+    check(near(r.answer("question").noul, 0.79), "noul 0.79")
+    let u = r.answer("urgency")
+    check(near(u.score, 2.06) and near(u.confidence, 0.49), "urgency score 2.06 (level 3 of 5)")
+    check(u.probabilities.len == 5 and near(u.probabilities[2].p, 0.43), "urgency distribution")
+  # control: the same reply read against a question with a fourth option is refused
+  let four = choice("kind", "?", @[opt("billing"), opt("bug"), opt("feature"), opt("other")])
+  let r4 = parseReply(200, reply("choice-ok.json"), @[four, yn])
+  check(not r4.ok and r4.refused, "control: an option with no probability is refused")
+  # control: a score with six levels does not fit the five-level reply
+  let six = score("urgency", "?", @["1", "2", "3", "4", "5", "6"])
+  let r6 = parseReply(200, reply("choice-ok.json"), @[six])
+  check(not r6.ok and r6.refused, "control: a level with no probability is refused")
+
+  # the docs' score example
+  let rs = parseReply(200, reply("score-docs-example.json"), @[sc])
+  check(rs.ok, "score reply: " & rs.error)
+  check(rs.ok and near(rs.answers[0].score, 1.7) and rs.answers[0].probabilities.len == 3, "score values")
+
+  # planted bad replies: each is refused, with the reason
+  # (hand-written: the recorded reply with the `kind` answer broken)
+  for (f, why) in [("planted-missing-option.json", "no probability for option feature"),
+                   ("planted-bad-sum.json", "sum"),
+                   ("planted-no-probabilities.json", "no probabilities"),
+                   ("planted-extra-key.json", "not an option")]:
+    let b = parseReply(200, reply(f), qs)
+    var found = false
+    for k in 0 .. b.error.len - why.len:
+      if b.error[k ..< k + why.len] == why: found = true
+    check(not b.ok and b.refused and found, f & " refused (" & why & "): got " & b.error)
+
+  # errors as values: 4xx refused, 5xx down
+  let e401 = parseReply(401, reply("http401.json"), qs)
+  check(not e401.ok and e401.refused and not e401.down, "401 refused")
+  check(e401.error == "HTTP 401: Cannot authenticate with the server. Please check your API key and try again.", "401 text: " & e401.error)
+  let e422 = parseReply(422, reply("http422.json"), qs)
+  check(not e422.ok and e422.refused and e422.error == "HTTP 422: body.questions.a.choice.criteria: Field required", "422 text: " & e422.error)
+  let e529 = parseReply(529, "{\"detail\":\"overloaded\"}", qs)
+  check(not e529.ok and e529.down and not e529.refused, "529 down")
+  let e429 = parseReply(429, "", qs)
+  check(not e429.ok and e429.down, "429 down (retry later)")
+  let bad = parseReply(200, "{not json", qs)
+  check(not bad.ok and bad.refused, "malformed JSON refused")
+
+  # no key: an error, no network
+  let c = newJev(apiKey = "", url = "http://127.0.0.1:9/never")
+  let nk = c.ask("x", qs)
+  if c.apiKey.len == 0:
+    check(not nk.ok and nk.error == "no API key (set TYPESAFE_API_KEY)", "no key")
+
+  # numbers
+  var ok = false
+  check(near(parseNum("0.96", ok), 0.96) and ok, "parseNum 0.96")
+  check(near(parseNum("1e-3", ok), 0.001) and ok, "parseNum 1e-3")
+  discard parseNum("1e400", ok)
+  check(not ok, "parseNum refuses 1e400")
+  discard parseNum("0.", ok)
+  check(not ok, "parseNum refuses 0.")
+
+  if fails == 0: echo "ok — all ", checks, " jev offline checks passed"
+  else:
+    echo fails, " of ", checks, " check(s) failed"
+    quit(1)
+
+main()

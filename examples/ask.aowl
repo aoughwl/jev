@@ -1,0 +1,27 @@
+## examples/ask.aowl — minimal library usage: three questions about a support
+## ticket in one request (a choice, a yes/no, a score).
+## Build it like the CLI (./build.sh example copies it with the deps). Needs TYPESAFE_API_KEY.
+
+import std/syncio
+import jev
+
+proc main() =
+  let c = newJev()
+  let r = c.ask("The export button does nothing since yesterday's update. Can you fix it?",
+                @[choice("kind", "What kind of support ticket is this?",
+                         @[opt("billing", "charges, invoices, refunds"),
+                           opt("bug", "something in the product is broken"),
+                           opt("feature", "a request for something new")]),
+                  noul("question", "Is this message a question?"),
+                  score("urgency", "How urgent is this ticket?",
+                        @["1 - can wait", "2 - this month", "3 - this week", "4 - today", "5 - right now"])])
+  if not r.ok:
+    echo "error: ", r.error
+    return
+  let k = r.answer("kind")
+  echo "kind: ", k.choice, " (confidence ", k.confidence, ")"
+  for p in k.probabilities: echo "  ", p.name, " ", p.p
+  echo "question: ", r.answer("question").noul
+  echo "urgency: ", r.answer("urgency").score + 1.0, " of 5"
+
+main()

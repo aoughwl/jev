@@ -1,0 +1,16 @@
+## The example request shared by the live test and the offline tests: a support
+## ticket asked three questions at once (a choice, a yes/no, a score).
+## tests/replies/choice-ok.json is the live reply to exactly this request.
+
+import jev
+
+const ticketText* = "I was charged twice for my subscription this month. Can you refund one of the charges?"
+
+proc ticketQuestions*(): seq[Question] =
+  @[choice("kind", "What kind of support ticket is this?",
+           @[opt("billing", "charges, invoices, refunds"),
+             opt("bug", "something in the product is broken"),
+             opt("feature", "a request for something new")]),
+    noul("question", "Is this message a question?"),
+    score("urgency", "How urgent is this ticket, from 1 (can wait) to 5 (right now)?",
+          @["1 - can wait", "2 - this month", "3 - this week", "4 - today", "5 - right now"])]

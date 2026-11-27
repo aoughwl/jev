@@ -1,0 +1,7 @@
+build/
+bin/
+*.key
+*.secret
+.env
+recordings-live/
+*.new

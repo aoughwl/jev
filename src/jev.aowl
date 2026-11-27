@@ -1,0 +1,367 @@
+## jev — an aowl client for TypeSafe's System One API (the model Jev).
+## =============================================================================
+## Jev answers CLOSED questions about a piece of text (the `state`): which of
+## these options (Choice), how much on this scale (Score), yes or no (Noul).
+## Every answer is a probability distribution, not generated text, so code can
+## act on a confident answer and send a doubtful one elsewhere.
+##
+##   let c = newJev()                                   # TYPESAFE_API_KEY from env
+##   let r = c.ask("I was charged twice this month.",
+##                 @[choice("kind", "What kind of support ticket is this?",
+##                          @[opt("billing", "charges, invoices, refunds"),
+##                            opt("bug", "something is broken"),
+##                            opt("feature", "a request for something new")])])
+##   if r.ok: echo r.answers[0].choice, " ", r.answers[0].confidence
+##
+## POST <url> (default https://api.typesafe.ai/v1/systemone), JSON with jsonref,
+## HTTP with the aoughwl `requests` aowl port. Error as value throughout:
+## nothing here raises. A reply whose distribution is missing or does not fit the
+## question (an option without a probability, an unknown key, a value outside
+## 0..1, a sum far from 1) is REFUSED: `ok` is false and `error` says why.
+
+import requests
+import jsonref
+import std/[envvars, syncio]
+
+const
+  DefaultUrl*   = "https://api.typesafe.ai/v1/systemone"
+  DefaultModel* = "jev-latest"
+  SumSlack*     = 0.02   ## a distribution must sum to 1 within this
+  authScheme    = "Bearer"
+
+type
+  QuestionKind* = enum
+    qkChoice, qkNoul, qkScore
+
+  Option* = object
+    name*: string          ## the key sent in `criteria` and returned in `probabilities`
+    description*: string   ## when it applies ("" = the name alone)
+
+  Question* = object
+    name*: string          ## your id for it; the answer carries the same name
+    kind*: QuestionKind
+    instructions*: string  ## the whole question (ids are not sent to the model)
+    options*: seq[Option]  ## choice: the options; score: the levels, lowest first
+    ifTrue*: string        ## noul: what counts as yes ("" = not sent)
+    ifFalse*: string       ## noul: what counts as no
+
+  Prob* = object
+    name*: string          ## an option's name (score: the level, "0", "1", ...)
+    p*: float
+
+  Answer* = object
+    name*: string
+    kind*: QuestionKind
+    choice*: string        ## choice: the most probable option
+    probabilities*: seq[Prob]  ## choice/score: in the question's option order
+    confidence*: float     ## choice/score: 0..1 (see docs: not the same as probability)
+    noul*: float           ## noul: probability of yes
+    score*: float          ## score: expected level (0 = the first)
+
+  Reply* = object
+    ok*: bool
+    error*: string
+    status*: int           ## HTTP status (0: no reply at all)
+    refused*: bool         ## 4xx, or a reply that does not fit: fix the request, do not retry
+    down*: bool            ## 5xx (529 = overloaded), 429, or transport: try again later
+    model*: string         ## the model that answered (an alias resolves, e.g. jev-1.14.0)
+    answers*: seq[Answer]  ## in the order of the questions asked
+    inputTokens*: int
+    outputTokens*: int
+    raw*: string           ## the reply body (never the request or its headers)
+
+  Jev* = object
+    apiKey*: string
+    url*: string
+    model*: string
+    profile*: string
+    verifyTls*: bool
+    timeoutMs*: int
+
+# --- constructors -----------------------------------------------------------
+
+proc newJev*(apiKey = ""; url = ""; model = ""; profile = "";
+             verifyTls = true; timeoutMs = 30000): Jev =
+  ## Empty arguments fall back to TYPESAFE_API_KEY, TYPESAFE_URL, JEV_MODEL,
+  ## then the defaults.
+  var k = apiKey
+  if k.len == 0: k = getEnv("TYPESAFE_API_KEY")
+  var u = url
+  if u.len == 0: u = getEnv("TYPESAFE_URL")
+  if u.len == 0: u = DefaultUrl
+  var m = model
+  if m.len == 0: m = getEnv("JEV_MODEL")
+  if m.len == 0: m = DefaultModel
+  result = Jev(apiKey: k, url: u, model: m, profile: profile,
+               verifyTls: verifyTls, timeoutMs: timeoutMs)
+
+proc opt*(name: string; description = ""): Option =
+  Option(name: name, description: description)
+
+proc choice*(name, instructions: string; options: seq[Option]): Question =
+  ## Pick one of `options` (1 to 255 of them).
+  Question(name: name, kind: qkChoice, instructions: instructions, options: options)
+
+proc noul*(name, instructions: string; ifTrue = ""; ifFalse = ""): Question =
+  ## Yes or no: the answer is the probability of yes.
+  Question(name: name, kind: qkNoul, instructions: instructions,
+           ifTrue: ifTrue, ifFalse: ifFalse)
+
+proc score*(name, instructions: string; levels: seq[string]): Question =
+  ## Rate on ordered levels (1 to 10), the first is level 0.
+  var os: seq[Option] = @[]
+  for i, l in levels: os.add Option(name: $i, description: l)
+  Question(name: name, kind: qkScore, instructions: instructions, options: os)
+
+# --- JSON -------------------------------------------------------------------
+
+proc kindStr*(k: QuestionKind): string =
+  case k
+  of qkChoice: "choice"
+  of qkNoul: "noul"
+  of qkScore: "score"
+
+proc questionToJson(q: Question): JsonValue =
+  result = newJObject()
+  result["type"] = newJString(kindStr(q.kind))
+  result["instructions"] = newJString(q.instructions)
+  case q.kind
+  of qkChoice:
+    let cr = newJObject()
+    for o in q.options:
+      cr[o.name] = (if o.description.len > 0: newJString(o.description) else: newJNull())
+    result["criteria"] = cr
+  of qkScore:
+    let cr = newJArray()
+    for o in q.options: cr.add newJString(o.description)
+    result["criteria"] = cr
+  of qkNoul:
+    if q.ifTrue.len > 0 or q.ifFalse.len > 0:
+      let cr = newJObject()
+      if q.ifTrue.len > 0: cr["true"] = newJString(q.ifTrue)
+      if q.ifFalse.len > 0: cr["false"] = newJString(q.ifFalse)
+      result["criteria"] = cr
+
+proc buildBody*(model, state: string; qs: seq[Question]): string =
+  ## The request body, exactly as sent (a recording key can hash this).
+  let root = newJObject()
+  root["model"] = newJString(model)
+  root["state"] = newJString(state)
+  let qo = newJObject()
+  for q in qs: qo[q.name] = questionToJson(q)
+  root["questions"] = qo
+  result = $root
+
+proc checkQuestions*(qs: seq[Question]): string =
+  ## "" when the questions can be sent; otherwise why not (no network is used).
+  if qs.len == 0: return "no questions"
+  for i, q in qs:
+    if q.name.len == 0: return "question " & $(i + 1) & " has no name"
+    for j in 0 ..< i:
+      if qs[j].name == q.name: return "two questions named " & q.name
+    case q.kind
+    of qkChoice:
+      if q.options.len == 0: return q.name & ": a choice needs at least one option"
+      if q.options.len > 255: return q.name & ": a choice takes at most 255 options"
+      for a in 0 ..< q.options.len:
+        if q.options[a].name.len == 0: return q.name & ": an option has no name"
+        for b in 0 ..< a:
+          if q.options[a].name == q.options[b].name:
+            return q.name & ": two options named " & q.options[a].name
+    of qkScore:
+      if q.options.len == 0 or q.options.len > 10: return q.name & ": a score takes 1 to 10 levels"
+    of qkNoul: discard
+  return ""
+
+proc digit(c: char): bool = c >= '0' and c <= '9'
+
+proc parseNum*(s: string; ok: var bool): float =
+  ## A JSON number lexeme to a float, without raising. `ok` false if it is not one.
+  ok = false
+  result = 0.0
+  var i = 0
+  var neg = false
+  if i < s.len and s[i] == '-':
+    neg = true
+    inc i
+  if i >= s.len or not digit(s[i]): return
+  while i < s.len and digit(s[i]):
+    result = result * 10.0 + float(ord(s[i]) - ord('0'))
+    inc i
+  if i < s.len and s[i] == '.':
+    inc i
+    if i >= s.len or not digit(s[i]): return
+    var scale = 0.1
+    while i < s.len and digit(s[i]):
+      result = result + float(ord(s[i]) - ord('0')) * scale
+      scale = scale * 0.1
+      inc i
+  if i < s.len and (s[i] == 'e' or s[i] == 'E'):
+    inc i
+    var eneg = false
+    if i < s.len and (s[i] == '+' or s[i] == '-'):
+      eneg = s[i] == '-'
+      inc i
+    if i >= s.len or not digit(s[i]): return
+    var e = 0
+    while i < s.len and digit(s[i]):
+      e = e * 10 + (ord(s[i]) - ord('0'))
+      if e > 400: return
+      inc i
+    for k in 0 ..< e:
+      if eneg: result = result / 10.0
+      else: result = result * 10.0
+  if i != s.len: return
+  if result > 1.0e308: return   # not finite (the API refuses such numbers too)
+  if neg: result = -result
+  ok = true
+
+proc numOf(v: JsonValue; x: var float): bool =
+  if v == nil or v.kind != jnNumber: return false
+  var ok = false
+  x = parseNum(v.num, ok)
+  return ok
+
+proc unit(x: float): bool = x >= 0.0 and x <= 1.0
+
+proc readDist(q: Question; probs: JsonValue; a: var Answer): string =
+  ## the distribution of a choice or score answer, checked against the question
+  if probs == nil or probs.kind != jnObject: return "no probabilities"
+  var sum = 0.0
+  for o in q.options:
+    var x = 0.0
+    if not numOf(probs{o.name}, x): return "no probability for option " & o.name
+    if not unit(x): return "probability of " & o.name & " is outside 0..1"
+    sum = sum + x
+    a.probabilities.add Prob(name: o.name, p: x)
+  let fs = probs.fields
+  for f in fs:
+    var known = false
+    for o in q.options:
+      if o.name == f[0]: known = true
+    if not known: return "a probability for " & f[0] & ", which is not an option"
+  if sum < 1.0 - SumSlack or sum > 1.0 + SumSlack:
+    return "the probabilities sum to " & $sum & ", not 1"
+  return ""
+
+proc readAnswer(q: Question; v: JsonValue; a: var Answer): string =
+  a = Answer(name: q.name, kind: q.kind)
+  if v == nil or v.kind != jnObject: return "no answer"
+  let t = v{"type"}.getStr("")
+  if t != kindStr(q.kind): return "an answer of type " & t & " to a " & kindStr(q.kind) & " question"
+  case q.kind
+  of qkChoice:
+    let e = readDist(q, v{"probabilities"}, a)
+    if e.len > 0: return e
+    a.choice = v{"choice"}.getStr("")
+    var isOpt = false
+    for o in q.options:
+      if o.name == a.choice: isOpt = true
+    if not isOpt: return "the choice " & a.choice & " is not an option"
+    if not numOf(v{"confidence"}, a.confidence) or not unit(a.confidence):
+      return "no confidence in 0..1"
+  of qkScore:
+    let e = readDist(q, v{"probabilities"}, a)
+    if e.len > 0: return e
+    if not numOf(v{"score"}, a.score): return "no score"
+    if a.score < 0.0 or a.score > float(q.options.len - 1): return "the score is outside the levels"
+    if not numOf(v{"confidence"}, a.confidence) or not unit(a.confidence):
+      return "no confidence in 0..1"
+  of qkNoul:
+    if not numOf(v{"noul"}, a.noul) or not unit(a.noul): return "no probability of yes in 0..1"
+  return ""
+
+proc errorText(doc: JsonValue): string =
+  ## the API's `detail`: a string, an object with `message`, or a list of field errors
+  let d = doc{"detail"}
+  if d == nil: return ""
+  if d.kind == jnString: return d.sval
+  if d.kind == jnObject:
+    let m = d{"message"}.getStr("")
+    if m.len > 0: return m
+    return $d
+  if d.kind == jnArray:
+    var s = ""
+    let es = d.elems
+    for e in es:
+      if s.len > 0: s.add "; "
+      var loc = ""
+      let ls = e{"loc"}
+      if ls != nil and ls.kind == jnArray:
+        let parts = ls.elems
+        for p in parts:
+          if loc.len > 0: loc.add "."
+          if p.kind == jnString: loc.add p.sval
+          else: loc.add $p
+      s.add loc & ": " & e{"msg"}.getStr("invalid")
+    return s
+  return $d
+
+proc parseReply*(status: int; body: string; qs: seq[Question]): Reply =
+  ## Read a reply body. Offline: this is what the tests run on recorded replies.
+  result = Reply(ok: false, status: status, raw: body)
+  var err = ""
+  let doc = parseJson(body, err)
+  if status < 200 or status >= 300:
+    result.refused = status >= 400 and status < 500 and status != 429
+    result.down = not result.refused
+    var msg = ""
+    if err.len == 0: msg = errorText(doc)
+    result.error = "HTTP " & $status & (if msg.len > 0: ": " & msg else: "")
+    return
+  if err.len > 0:
+    result.refused = true
+    result.error = "malformed JSON reply: " & err
+    return
+  result.model = doc{"model"}.getStr("")
+  result.inputTokens = int(doc{"usage"}{"input_tokens"}.getInt(0))
+  result.outputTokens = int(doc{"usage"}{"output_tokens"}.getInt(0))
+  let ans = doc{"answers"}
+  for q in qs:
+    var a = Answer()
+    let e = readAnswer(q, ans{q.name}, a)
+    if e.len > 0:
+      result.refused = true
+      result.error = "refused the reply to " & q.name & ": " & e
+      result.answers = @[]
+      return
+    result.answers.add a
+  result.ok = true
+
+# --- the call ---------------------------------------------------------------
+
+proc ask*(c: Jev; state: string; qs: seq[Question]): Reply =
+  ## One request: every question is answered against the same state, in
+  ## parallel on the server. Never raises; check `.ok` / `.error`.
+  let bad = checkQuestions(qs)
+  if bad.len > 0:
+    return Reply(ok: false, refused: true, error: bad)
+  if c.apiKey.len == 0:
+    return Reply(ok: false, refused: true, error: "no API key (set TYPESAFE_API_KEY)")
+  let body = buildBody(c.model, state, qs)
+  let s = newSession(c.profile, "", c.verifyTls, c.timeoutMs)
+  let hdrs = @[
+    ("authorization", authScheme & " " & c.apiKey),
+    ("content-type", "application/json")]
+  let r = s.post(c.url, body, hdrs)
+  s.close()
+  if r.error.len > 0:
+    return Reply(ok: false, down: true, error: "transport: " & r.error, status: r.status)
+  result = parseReply(r.status, r.body, qs)
+
+proc answer*(r: Reply; name: string): Answer =
+  ## the answer to the question called `name` (an empty Answer if none)
+  for a in r.answers:
+    if a.name == name: return a
+  return Answer()
+
+proc top2*(a: Answer; best, second: var float) =
+  ## the two highest probabilities (0 when there are fewer options)
+  best = 0.0
+  second = 0.0
+  for p in a.probabilities:
+    if p.p > best:
+      second = best
+      best = p.p
+    elif p.p > second:
+      second = p.p

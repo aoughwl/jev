@@ -1,0 +1,50 @@
+## The one live test (opt-in): a real request to Jev, its reply checked.
+## Runs only when JEV_LIVE=1 and TYPESAFE_API_KEY is set; otherwise it says it
+## skipped and exits 0. Prints the answers and the time, never the key.
+## With JEV_RECORD=PATH it also writes the reply body (never the request or its
+## headers) to PATH: that is how tests/replies/choice-ok.json was recorded.
+
+import std/[syncio, envvars]
+import std/posix/posix
+import jev
+import ticket
+
+proc nowMs(): int =
+  ## a monotonic clock in milliseconds (std/monotimes does not build alone: see README)
+  var ts: Timespec = default(Timespec)
+  discard clock_gettime(CLOCK_MONOTONIC, ts)
+  result = int(ts.tv_sec.int64 * 1000 + ts.tv_nsec.int64 div 1_000_000)
+
+proc main() =
+  if getEnv("JEV_LIVE") != "1" or getEnv("TYPESAFE_API_KEY").len == 0:
+    echo "skip — live test (set JEV_LIVE=1 and TYPESAFE_API_KEY)"
+    return
+  let c = newJev()
+  let t0 = nowMs()
+  let r = c.ask(ticketText, ticketQuestions())
+  let ms = nowMs() - t0
+  let rec = getEnv("JEV_RECORD")
+  if rec.len > 0 and r.raw.len > 0:
+    try: writeFile(rec, r.raw)
+    except:
+      echo "FAIL: cannot write ", rec
+      quit(1)
+  if not r.ok:
+    echo "FAIL: live call: ", r.error
+    quit(1)
+  let k = r.answer("kind")
+  let q = r.answer("question").noul
+  let u = r.answer("urgency")
+  echo "live: kind=", k.choice, " (confidence ", k.confidence, ")",
+       " question=", (if q > 0.5: "yes" else: "no"),
+       " urgency=", u.score + 1.0, " of 5",
+       " model=", r.model, " time=", ms, " ms"
+  if k.choice != "billing":
+    echo "FAIL: expected billing"
+    quit(1)
+  if q <= 0.5:
+    echo "FAIL: expected a question"
+    quit(1)
+  echo "ok — live test passed"
+
+main()

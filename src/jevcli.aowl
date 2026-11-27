@@ -1,0 +1,158 @@
+## jev — the headless CLI: one closed question to Jev, the distribution printed.
+##
+##   jev -q "Which greeting is this?" --option hello --option goodbye --state "hi there!"
+##   jev -q "Is this message a question?" --yes-no --state - < message.txt
+##   jev -q "How urgent?" --score --option "can wait" --option "today" --state "..." --json
+##
+## Options: --option NAME (repeat; "NAME=DESCRIPTION" gives a description),
+## --yes-no (a Noul), --score (the options are levels, lowest first), --state TEXT
+## (or - for stdin), --model M, --json (the raw reply body), --time (the latency).
+## Exit 0 on an answer; 1 on an error (one `error: ...` line on stderr; 3 when
+## the API refused, 4 when it is down); 2 when no TYPESAFE_API_KEY is set.
+## Never prints the key or any request header.
+
+import std/[syncio, envvars, cmdline]
+import std/posix/posix
+import jev
+
+proc nowMs(): int =
+  ## a monotonic clock in milliseconds (std/monotimes does not build alone: see README)
+  var ts: Timespec = default(Timespec)
+  discard clock_gettime(CLOCK_MONOTONIC, ts)
+  result = int(ts.tv_sec.int64 * 1000 + ts.tv_nsec.int64 div 1_000_000)
+
+proc fail(msg: string; code: int) {.noreturn.} =
+  var line = "error: "
+  for ch in msg:
+    if ch == '\n' or ch == '\r': line.add ' '
+    else: line.add ch
+  stderr.writeLine line
+  quit code
+
+proc usage() {.noreturn.} =
+  fail("usage: jev -q QUESTION (--option NAME[=DESCRIPTION] ... | --yes-no) [--score] " &
+       "[--state TEXT|-] [--model M] [--json] [--time]", 1)
+
+proc fmt3*(x: float): string =
+  ## 0.987 -> "0.987" (three decimals, no exponent)
+  var v = x
+  var neg = false
+  if v < 0.0:
+    neg = true
+    v = -v
+  let m = int(v * 1000.0 + 0.5)
+  let whole = m div 1000
+  let frac = m mod 1000
+  result = (if neg: "-" else: "") & $whole & "."
+  if frac < 100: result.add "0"
+  if frac < 10: result.add "0"
+  result.add $frac
+
+proc bar(p: float): string =
+  result = ""
+  let n = int(p * 20.0 + 0.5)
+  for i in 0 ..< n: result.add "#"
+
+proc pad(s: string; n: int): string =
+  result = s
+  while result.len < n: result.add " "
+
+proc main() =
+  var q = ""
+  var state = ""
+  var haveState = false
+  var opts: seq[Option] = @[]
+  var yesNo = false
+  var isScore = false
+  var json = false
+  var timeIt = false
+  var model = ""
+  var i = 1
+  let n = paramCount()
+  while i <= n:
+    let a = paramStr(i)
+    if (a == "-q" or a == "--question") and i < n:
+      q = paramStr(i + 1)
+      i += 2
+    elif a == "--option" and i < n:
+      let s = paramStr(i + 1)
+      var eq = -1
+      for k in 0 ..< s.len:
+        if s[k] == '=' and eq < 0: eq = k
+      if eq > 0: opts.add opt(s[0 ..< eq], s[eq + 1 ..< s.len])
+      else: opts.add opt(s, "")
+      i += 2
+    elif a == "--state" and i < n:
+      state = paramStr(i + 1)
+      haveState = true
+      i += 2
+    elif a == "--model" and i < n:
+      model = paramStr(i + 1)
+      i += 2
+    elif a == "--yes-no":
+      yesNo = true
+      inc i
+    elif a == "--score":
+      isScore = true
+      inc i
+    elif a == "--json":
+      json = true
+      inc i
+    elif a == "--time":
+      timeIt = true
+      inc i
+    else:
+      usage()
+  if q.len == 0: usage()
+  if yesNo and opts.len > 0: fail("--yes-no takes no --option", 1)
+  if not yesNo and opts.len == 0: usage()
+  if haveState and state == "-":
+    try: state = readAll(stdin)
+    except: fail("cannot read the state from stdin", 1)
+  if not haveState: state = q
+
+  var question: Question
+  if yesNo: question = noul("answer", q)
+  elif isScore:
+    var ls: seq[string] = @[]
+    for o in opts: ls.add (if o.description.len > 0: o.description else: o.name)
+    question = score("answer", q, ls)
+  else: question = choice("answer", q, opts)
+  let bad = checkQuestions(@[question])
+  if bad.len > 0: fail(bad, 1)
+
+  let key = getEnv("TYPESAFE_API_KEY")
+  if key.len == 0: fail("no TYPESAFE_API_KEY", 2)
+  let c = newJev(apiKey = key, model = model)
+  let t0 = nowMs()
+  let r = c.ask(state, @[question])
+  let ms = nowMs() - t0
+  if json:
+    if r.raw.len > 0:
+      stdout.write r.raw
+      if r.raw[r.raw.len - 1] != '\n': stdout.write "\n"
+  if not r.ok:
+    fail(r.error, (if r.refused: 3 elif r.down: 4 else: 1))
+  if json:
+    if timeIt: stderr.writeLine "time: " & $ms & " ms"
+    return
+  let ans = r.answers[0]
+  case ans.kind
+  of qkNoul:
+    echo "yes  ", fmt3(ans.noul), "  ", bar(ans.noul)
+    echo "no   ", fmt3(1.0 - ans.noul), "  ", bar(1.0 - ans.noul)
+  of qkChoice, qkScore:
+    var w = 0
+    for k, p in ans.probabilities:
+      let label = (if ans.kind == qkScore: opts[k].name else: p.name)
+      if label.len > w: w = label.len
+    for k, p in ans.probabilities:
+      let label = (if ans.kind == qkScore: opts[k].name else: p.name)
+      echo pad(label, w), "  ", fmt3(p.p), "  ", bar(p.p)
+    if ans.kind == qkChoice: echo "choice: ", ans.choice, "  confidence: ", fmt3(ans.confidence)
+    else: echo "score: ", fmt3(ans.score), "  confidence: ", fmt3(ans.confidence)
+  var tail = "model: " & r.model & "  tokens: " & $r.inputTokens & " in"
+  if timeIt: tail.add "  time: " & $ms & " ms"
+  echo tail
+
+main()
